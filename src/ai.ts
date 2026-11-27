@@ -17,6 +17,7 @@ Rules:
 - amount is the total paid, not tax alone.
 - If the date is missing, use today's date: {today}.
 - If currency is missing, use {currency}.
+- Indonesian amounts may use dots as thousands separators (1.499.000 means 1499000), not a decimal.
 - Keep notes short. Do not invent a vendor; use "Unknown" if you cannot read one.
 - confidence is between 0 and 1.`;
 

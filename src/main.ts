@@ -1,6 +1,6 @@
 import "./styles.css";
 import { extractEntry, fileToInline } from "./ai";
-import { hasFirebaseConfig } from "./firebase";
+import { getAppCheckMode, hasFirebaseConfig, probeOnDeviceAvailability } from "./firebase";
 import {
   currentMonth,
   exportCsv,
@@ -14,11 +14,15 @@ import {
   CATEGORIES,
   categoryLabel,
   type Category,
+  type Draft,
   type Entry,
   type InferenceSource,
 } from "./types";
 
 type View = "ledger" | "capture" | "insights" | "settings";
+
+const PRIVACY =
+  "Your saved ledger stays in your browser. When Gemini Nano is available, extraction happens on-device. If it isn't, Klar uses Firebase AI Logic's cloud fallback.";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 const defaultCurrency = localStorage.getItem("klar.currency") ?? "IDR";
@@ -30,6 +34,7 @@ let toastTimer = 0;
 let draftNote = "";
 let draftImage: File | null = null;
 let lastSource: InferenceSource | null = null;
+let pending: { draft: Draft; source: InferenceSource; rawInput: string; hasImage: boolean } | null = null;
 
 function toast(message: string) {
   clearTimeout(toastTimer);
@@ -39,7 +44,7 @@ function toast(message: string) {
   node.className = "toast";
   node.textContent = message;
   document.body.append(node);
-  toastTimer = window.setTimeout(() => node.remove(), 3200);
+  toastTimer = window.setTimeout(() => node.remove(), 4200);
 }
 
 function monthEntries(): Entry[] {
@@ -115,23 +120,25 @@ function header(): string {
 }
 
 function headline(): string {
-  if (view === "capture") return "Capture a cost.";
+  if (view === "capture") return pending ? "Review this entry." : "Capture a cost.";
   if (view === "insights") return "See the month.";
-  if (view === "settings") return "Keep it private.";
-  return "Your books, on your machine.";
+  if (view === "settings") return "How Klar treats your data.";
+  return "A private-first ledger.";
 }
 
 function lede(): string {
   if (view === "capture") {
-    return "Type a note or drop a receipt. Klar prefers Gemini Nano on this Chrome, and only falls back to the cloud when the on-device model cannot run.";
+    return pending
+      ? "Check the extracted fields before they are saved. AI output is a draft, not verified bookkeeping."
+      : "Type a note or drop a JPEG or PNG receipt. Klar prefers Gemini Nano on compatible Chrome desktops, and uses Firebase AI Logic's cloud fallback when the on-device model cannot run.";
   }
   if (view === "insights") {
-    return "Category mix and inference source for the selected month. Nothing leaves this browser unless a cloud fallback is required.";
+    return "Spending by category and inference source for the selected month, from entries stored in this browser.";
   }
   if (view === "settings") {
-    return "Entries live in local storage. Firebase AI Logic is used only to read a note or receipt, with App Check in front of the API.";
+    return "Saved ledger entries live in local storage. Firebase AI Logic is used only to read a note or receipt.";
   }
-  return "A quiet ledger for freelancers and studio work. Receipts stay on this device whenever Chrome can run Gemini Nano.";
+  return "AI where it belongs. A quiet bookkeeping assistant for freelancers and studio work — not certified accounting or tax software.";
 }
 
 function sourceBadge(source: InferenceSource | null): string {
@@ -139,18 +146,27 @@ function sourceBadge(source: InferenceSource | null): string {
     return `<span class="badge">Hybrid ready</span>`;
   }
   if (source === "ON_DEVICE") {
-    return `<span class="badge badge dot device">On-device</span>`;
+    return `<span class="badge badge-stack dot device"><strong>On-device</strong><em>Processed locally with Gemini Nano</em></span>`;
   }
   if (source === "IN_CLOUD") {
-    return `<span class="badge badge dot cloud">Cloud fallback</span>`;
+    return `<span class="badge badge-stack dot cloud"><strong>Cloud fallback</strong><em>Processed using Firebase AI Logic cloud fallback</em></span>`;
   }
-  return `<span class="badge">Source unknown</span>`;
+  return `<span class="badge badge-stack"><strong>Source unknown</strong><em>The SDK did not report inferenceSource</em></span>`;
+}
+
+function privacyNotice(): string {
+  return `<p class="notice" role="note">${PRIVACY}</p>`;
 }
 
 function ledgerView(): string {
   const list = monthEntries();
   const device = list.filter((e) => e.source === "ON_DEVICE").length;
   const cloud = list.filter((e) => e.source === "IN_CLOUD").length;
+  const empty = `
+    <div class="empty-state">
+      <p class="empty">No entries this month yet. Klar turns a short payment note or a JPEG/PNG receipt into a structured ledger row you can review, then keeps the saved record in this browser.</p>
+      <button class="btn" data-sample>Try a sample note</button>
+    </div>`;
   return `
     <section class="grid stats">
       <article class="card">
@@ -173,7 +189,7 @@ function ledgerView(): string {
           <button class="btn" data-view="capture">New entry</button>
         </div>
       </div>
-      ${list.length ? `<div class="list">${list.map(entryRow).join("")}</div>` : `<p class="empty">No entries this month yet. Capture a note or receipt to start the ledger.</p>`}
+      ${list.length ? `<div class="list">${list.map(entryRow).join("")}</div>` : empty}
     </section>
   `;
 }
@@ -194,10 +210,12 @@ function entryRow(entry: Entry): string {
 }
 
 function captureView(): string {
+  if (pending) return reviewView(pending);
   const preview = draftImage ? URL.createObjectURL(draftImage) : "";
   return `
     <section class="split">
       <article class="card">
+        ${privacyNotice()}
         <form class="form" id="capture-form">
           <label>Note
             <textarea id="note" placeholder="Canva Pro annual, 1.499.000 IDR, paid 12 Nov">${escapeHtml(draftNote)}</textarea>
@@ -206,6 +224,7 @@ function captureView(): string {
             <input id="file" type="file" accept="image/jpeg,image/png" hidden />
           </div>
           ${preview ? `<img class="preview" alt="Receipt preview" src="${preview}" />` : ""}
+          ${draftImage ? `<p class="notice warn">If Gemini Nano is not available, this receipt image will be sent to Firebase AI Logic's cloud fallback. You will be asked to confirm before that happens.</p>` : ""}
           <div class="row-actions">
             <button class="btn" id="read" ${busy ? "disabled" : ""}>${busy ? "Reading…" : "Read with hybrid AI"}</button>
             <button class="btn ghost" type="button" id="clear-image" ${draftImage ? "" : "hidden"}>Remove image</button>
@@ -213,9 +232,43 @@ function captureView(): string {
         </form>
       </article>
       <article class="card quiet">
-        <h2 style="margin-bottom:8px">Why hybrid</h2>
-        <p class="lede" style="margin-top:0">Short notes and receipt photos can be classified on-device, so amounts never have to leave the laptop. Long or unusual documents fall back to Gemini in the cloud, and Klar always shows which path ran.</p>
-        <p class="meta" style="margin-top:18px;color:var(--muted);font-size:13px;line-height:1.5">On-device path needs Chrome 139+ on desktop with the Gemini Nano multimodal Prompt API flag enabled. The first run may download the local model.</p>
+        <h2 style="margin-bottom:8px">Why this is a ledger, not a chat</h2>
+        <p class="lede" style="margin-top:0">Freelancers already paste notes into a chatbot and copy the result into a spreadsheet. Klar is the workflow around that extraction: review the fields, save a monthly record, see spending by category, and export CSV. Hybrid inference is how the read stays on-device when Chrome can run Gemini Nano, and still works when it cannot.</p>
+        <p class="meta" style="margin-top:18px;color:var(--muted);font-size:13px;line-height:1.5">On-device path needs Chrome 139+ on desktop with the Gemini Nano multimodal Prompt API flag enabled, and the local model downloaded. The first run may take several minutes. A successful response is not proof of on-device inference — only the SDK <code>inferenceSource</code> is.</p>
+      </article>
+    </section>
+  `;
+}
+
+function reviewView(item: NonNullable<typeof pending>): string {
+  const d = item.draft;
+  const options = CATEGORIES.map(
+    ({ id, label }) => `<option value="${id}" ${d.category === id ? "selected" : ""}>${label}</option>`,
+  ).join("");
+  return `
+    <section class="split">
+      <article class="card">
+        ${privacyNotice()}
+        ${sourceBadge(item.source)}
+        <form class="form" id="review-form">
+          <label>Vendor <input id="r-vendor" value="${escapeHtml(d.vendor)}" /></label>
+          <div class="row-actions" style="gap:12px">
+            <label>Amount <input id="r-amount" inputmode="decimal" value="${escapeHtml(String(d.amount))}" /></label>
+            <label>Currency <input id="r-currency" maxlength="8" value="${escapeHtml(d.currency)}" /></label>
+          </div>
+          <label>Date <input id="r-date" type="date" value="${escapeHtml(d.date)}" /></label>
+          <label>Category <select id="r-category">${options}</select></label>
+          <label>Notes <input id="r-notes" value="${escapeHtml(d.notes)}" /></label>
+          <p class="meta">Model confidence ${Math.round(d.confidence * 100)}%. Review these fields before they become a ledger entry.</p>
+          <div class="row-actions">
+            <button class="btn" id="save-entry" type="submit">Save to ledger</button>
+            <button class="btn ghost" id="discard-entry" type="button">Discard</button>
+          </div>
+        </form>
+      </article>
+      <article class="card quiet">
+        <h2 style="margin-bottom:8px">Original input</h2>
+        <p class="lede" style="margin-top:0">${item.rawInput ? escapeHtml(item.rawInput) : item.hasImage ? "A JPEG or PNG receipt was attached." : "No note was typed."}</p>
       </article>
     </section>
   `;
@@ -225,7 +278,7 @@ function insightsView(): string {
   const list = monthEntries();
   const byCat = new Map<Category, number>();
   for (const entry of list) {
-    const key = entry.currency === largestCurrency(list) ? entry.category : entry.category;
+    const key = entry.category;
     byCat.set(key, (byCat.get(key) ?? 0) + (entry.currency === largestCurrency(list) ? entry.amount : 0));
   }
   const max = Math.max(1, ...byCat.values());
@@ -235,7 +288,7 @@ function insightsView(): string {
   }).join("");
   return `
     <section class="grid stats">
-      <article class="card"><div class="metric">${primaryTotal(list)}<span>Primary currency this month</span></div></article>
+      <article class="card"><div class="metric">${primaryTotal(list)}<span>Spent in the primary currency</span></div></article>
       <article class="card quiet"><div class="metric">${deviceShare(list)}<span>Share of entries read on-device</span></div></article>
       <article class="card quiet"><div class="metric">${list.filter((e) => e.hasImage).length}<span>Receipt images</span></div></article>
     </section>
@@ -253,14 +306,23 @@ function largestCurrency(list: Entry[]): string {
 }
 
 function settingsView(): string {
+  const mode = getAppCheckMode();
+  const modeLabel =
+    mode === "recaptcha-v3"
+      ? "reCAPTCHA v3 (ReCaptchaV3Provider, production site key configured)"
+      : mode === "debug"
+        ? "Firebase App Check debug provider (FIREBASE_APPCHECK_DEBUG_TOKEN). Official rules accept debug tokens. Register the token printed in the Chrome console if enforcement is on."
+        : "Firebase is not configured in this build.";
   return `
     <section class="split">
       <article class="card">
+        ${privacyNotice()}
         <form class="form" id="settings-form">
           <label>Default currency
             <input id="currency" maxlength="3" value="${escapeHtml(defaultCurrency)}" />
           </label>
           <p class="meta" style="color:var(--muted);font-size:13px;line-height:1.5">Firebase project: ${import.meta.env.VITE_FIREBASE_PROJECT_ID || "not configured yet"}</p>
+          <p class="meta" style="color:var(--muted);font-size:13px;line-height:1.5">App Check: ${modeLabel}</p>
           <div class="row-actions">
             <button class="btn" type="submit">Save</button>
             <button class="btn ghost" type="button" id="wipe">Clear local ledger</button>
@@ -268,11 +330,12 @@ function settingsView(): string {
         </form>
       </article>
       <article class="card quiet">
-        <h2>Chrome setup</h2>
+        <h2>Chrome setup for on-device inference</h2>
         <ol>
           <li>Use Chrome 139 or later on desktop.</li>
           <li>Enable <code>chrome://flags/#prompt-api-for-gemini-nano-multimodal-input</code>.</li>
-          <li>Restart Chrome. Optionally run <code>await LanguageModel.create()</code> in DevTools to pre-download Gemini Nano.</li>
+          <li>Restart Chrome. Optionally run <code>await LanguageModel.create()</code> in DevTools to pre-download Gemini Nano. The download can take several minutes.</li>
+          <li>A successful extraction is not proof of on-device inference. Check the source badge, which reflects the SDK <code>inferenceSource</code>.</li>
         </ol>
       </article>
     </section>
@@ -288,8 +351,8 @@ function setupScreen(): string {
       <ol>
         <li>Create or open a Firebase project and start Firebase AI Logic with the Gemini Developer API.</li>
         <li>Register a web app and copy the config into a <code>.env</code> file from <code>.env.example</code>.</li>
-        <li>Enforce App Check for AI Logic. Use a debug token on localhost; add a reCAPTCHA v3 site key for the production domain.</li>
-        <li>Rebuild and deploy. Entries still stay in the browser unless a cloud fallback is required.</li>
+        <li>Initialize App Check. Debug tokens are accepted for this hackathon. A reCAPTCHA v3 site key is optional for production.</li>
+        <li>Rebuild and deploy. Saved ledger entries stay in the browser.</li>
       </ol>
       <div class="row-actions" style="margin-top:18px">
         <a class="btn" href="https://firebase.google.com/docs/ai-logic/hybrid/web/get-started" target="_blank" rel="noreferrer">Open the hybrid guide</a>
@@ -326,6 +389,11 @@ function bindLedger() {
     a.click();
     URL.revokeObjectURL(url);
   });
+  app.querySelector("[data-sample]")?.addEventListener("click", () => {
+    draftNote = "Canva Pro annual, 1.499.000 IDR, paid 12 Nov 2026";
+    view = "capture";
+    render();
+  });
   app.querySelectorAll("[data-del]").forEach((button) => {
     button.addEventListener("click", () => {
       const id = button.getAttribute("data-del");
@@ -337,6 +405,10 @@ function bindLedger() {
 }
 
 function bindCapture() {
+  if (pending) {
+    bindReview();
+    return;
+  }
   const note = app.querySelector<HTMLTextAreaElement>("#note")!;
   const drop = app.querySelector<HTMLDivElement>("#drop")!;
   const file = app.querySelector<HTMLInputElement>("#file")!;
@@ -370,6 +442,15 @@ function bindCapture() {
       toast("Add a note or a receipt photo first.");
       return;
     }
+    if (draftImage) {
+      const availability = await probeOnDeviceAvailability();
+      if (availability !== "available") {
+        const ok = confirm(
+          "Gemini Nano is not available in this browser, so this receipt image will be sent to Firebase AI Logic's cloud fallback. Your saved ledger still stays in the browser. Continue?",
+        );
+        if (!ok) return;
+      }
+    }
     busy = true;
     render();
     try {
@@ -380,27 +461,59 @@ function bindCapture() {
         defaultCurrency,
       });
       lastSource = source;
-      const entry: Entry = {
-        id: uid(),
-        ...draft,
+      pending = {
+        draft,
         source,
-        createdAt: new Date().toISOString(),
         rawInput: draftNote,
         hasImage: Boolean(draftImage),
       };
-      entries = [entry, ...entries];
-      saveEntries(entries);
-      draftNote = "";
-      draftImage = null;
-      month = monthKey(entry.date);
-      view = "ledger";
-      toast(source === "ON_DEVICE" ? "Read on-device and saved." : "Read with cloud fallback and saved.");
+      toast(source === "ON_DEVICE" ? "Read on-device. Review before saving." : "Read with cloud fallback. Review before saving.");
     } catch (error) {
       toast(error instanceof Error ? error.message : "Could not read that entry.");
     } finally {
       busy = false;
       render();
     }
+  });
+}
+
+function bindReview() {
+  app.querySelector("#discard-entry")?.addEventListener("click", () => {
+    pending = null;
+    render();
+  });
+  app.querySelector("#review-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!pending) return;
+    const amount = Number(app.querySelector<HTMLInputElement>("#r-amount")!.value);
+    if (!Number.isFinite(amount) || amount < 0) {
+      toast("Enter a valid amount before saving.");
+      return;
+    }
+    const category = app.querySelector<HTMLSelectElement>("#r-category")!.value as Category;
+    const entry: Entry = {
+      id: uid(),
+      vendor: app.querySelector<HTMLInputElement>("#r-vendor")!.value.trim() || "Unknown",
+      amount,
+      currency: app.querySelector<HTMLInputElement>("#r-currency")!.value.trim().toUpperCase() || defaultCurrency,
+      date: app.querySelector<HTMLInputElement>("#r-date")!.value || pending.draft.date,
+      category: CATEGORIES.some((item) => item.id === category) ? category : "other",
+      notes: app.querySelector<HTMLInputElement>("#r-notes")!.value.trim(),
+      confidence: pending.draft.confidence,
+      source: pending.source,
+      createdAt: new Date().toISOString(),
+      rawInput: pending.rawInput,
+      hasImage: pending.hasImage,
+    };
+    entries = [entry, ...entries];
+    saveEntries(entries);
+    draftNote = "";
+    draftImage = null;
+    pending = null;
+    month = monthKey(entry.date);
+    view = "ledger";
+    toast("Saved in this browser.");
+    render();
   });
 }
 

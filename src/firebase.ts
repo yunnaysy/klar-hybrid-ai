@@ -9,9 +9,12 @@ import {
   Schema,
 } from "firebase/ai";
 
+export type AppCheckMode = "recaptcha-v3" | "debug";
+
 export interface FirebaseBundle {
   app: FirebaseApp;
-  appCheck: AppCheck | null;
+  appCheck: AppCheck;
+  appCheckMode: AppCheckMode;
   model: GenerativeModel;
   configured: true;
 }
@@ -68,28 +71,25 @@ export function initFirebase(): FirebaseBundle {
 
   const app = initializeApp(getFirebaseConfig());
 
-  // App Check is required for Firebase AI Logic. Use the debug provider on
-  // localhost. For production, set VITE_FIREBASE_APPCHECK_SITE_KEY to a
-  // reCAPTCHA v3 site key and register the domain in the Firebase console.
-  if (import.meta.env.DEV) {
+  // App Check is required for Firebase AI Logic. Official hackathon rules
+  // accept debug tokens. A production reCAPTCHA v3 site key is used only
+  // when VITE_FIREBASE_APPCHECK_SITE_KEY is set. Do not ship a reusable
+  // debug token in the public bundle.
+  const siteKey = (import.meta.env.VITE_FIREBASE_APPCHECK_SITE_KEY as string | undefined)?.trim();
+  let appCheckMode: AppCheckMode;
+  if (siteKey) {
+    appCheckMode = "recaptcha-v3";
+  } else {
+    appCheckMode = "debug";
+    // Official web debug path: set this before initializeAppCheck().
     // @ts-expect-error debug flag is a supported Firebase App Check hook
     self.FIREBASE_APPCHECK_DEBUG_TOKEN = true;
   }
 
-  let appCheck: AppCheck | null = null;
-  const siteKey = import.meta.env.VITE_FIREBASE_APPCHECK_SITE_KEY as string | undefined;
-  if (siteKey) {
-    appCheck = initializeAppCheck(app, {
-      provider: new ReCaptchaV3Provider(siteKey),
-      isTokenAutoRefreshEnabled: true,
-    });
-  } else if (import.meta.env.DEV) {
-    // Debug mode still needs initializeAppCheck so enforcement can accept the token.
-    appCheck = initializeAppCheck(app, {
-      provider: new ReCaptchaV3Provider("debug-placeholder"),
-      isTokenAutoRefreshEnabled: true,
-    });
-  }
+  const appCheck = initializeAppCheck(app, {
+    provider: new ReCaptchaV3Provider(siteKey || "unused-debug-mode"),
+    isTokenAutoRefreshEnabled: true,
+  });
 
   const ai = getAI(app, { backend: new GoogleAIBackend() });
   const model = getGenerativeModel(ai, {
@@ -116,7 +116,7 @@ export function initFirebase(): FirebaseBundle {
               {
                 type: "text",
                 value:
-                  "You extract bookkeeping entries from short notes or receipt photos. Reply with JSON only. Prefer the user's local currency if it is mentioned; otherwise use the currency symbol or ISO code in the input. Categories must be one of: design, software, travel, meals, contractors, supplies, rent, utilities, marketing, other. Dates must be YYYY-MM-DD. Amounts are numbers, not strings. confidence is 0 to 1.",
+                  "You extract bookkeeping entries from short notes or receipt photos. Reply with JSON only. Prefer the user's local currency if it is mentioned; otherwise use the currency symbol or ISO code in the input. Indonesian amounts may use dots as thousands separators (1.499.000 means 1499000). Categories must be one of: design, software, travel, meals, contractors, supplies, rent, utilities, marketing, other. Dates must be YYYY-MM-DD. Amounts are numbers, not strings. confidence is 0 to 1.",
               },
             ],
           },
@@ -125,12 +125,28 @@ export function initFirebase(): FirebaseBundle {
     },
   });
 
-  bundle = { app, appCheck, model, configured: true };
+  bundle = { app, appCheck, appCheckMode, model, configured: true };
   return bundle;
+}
+
+export function getAppCheckMode(): AppCheckMode | "unconfigured" {
+  if (!hasFirebaseConfig()) return "unconfigured";
+  return initFirebase().appCheckMode;
 }
 
 export async function ensureOnDevice(model: GenerativeModel): Promise<void> {
   if (deviceReady) return;
   await model.initializeDeviceModel();
   deviceReady = true;
+}
+
+export async function probeOnDeviceAvailability(): Promise<"available" | "unavailable" | "unknown"> {
+  try {
+    const LM = (globalThis as unknown as { LanguageModel?: { availability?: () => Promise<string> } }).LanguageModel;
+    if (!LM?.availability) return "unavailable";
+    const status = await LM.availability();
+    return status === "available" ? "available" : "unavailable";
+  } catch {
+    return "unknown";
+  }
 }

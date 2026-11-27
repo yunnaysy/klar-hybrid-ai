@@ -220,3 +220,34 @@ textarea { min-height: 110px; resize: vertical; }
 
 .empty { padding: 28px 8px; color: var(--muted); text-align: center; }
 .split { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; }
+
+.badge-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 14px;
+  line-height: 1.25;
+  max-width: 240px;
+  white-space: normal;
+  text-align: left;
+}
+.badge-stack strong { font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; }
+.badge-stack em { font-style: normal; font-weight: 400; font-size: 12px; color: var(--ink-soft); text-transform: none; letter-spacing: 0; }
+.notice {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgba(28, 25, 23, 0.04);
+  border: 1px solid var(--line);
+  color: var(--ink-soft);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.notice.warn {
+  background: rgba(154, 52, 18, 0.06);
+  border-color: rgba(154, 52, 18, 0.16);
+}
+.empty-state { display: grid; gap: 16px; justify-items: start; padding: 8px 0 4px; }
+.empty-state .empty { margin: 0; }
+.form .row-actions label { flex: 1; }
